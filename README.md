@@ -3,3 +3,4 @@
 ## 各種Agents Skills
 
 - lerobot-installer
+- jetracer-installer
