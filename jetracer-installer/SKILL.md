@@ -51,6 +51,9 @@ JetPack 6.x以前はFaBo公式の`FaBoPlatform/Jetson_script`
 - TensorRT(pip)とtorch2trtを導入（`--no-tensorrt`で無効化）
 - `~/.bashrc`を更新（conda自動activate / CUDA PATH / JETSON_MODEL_NAME）
 - `gpio`/`i2c`グループ追加、`/etc/udev/rules.d/99-jetracer-hw.rules`を配置
+- `/etc/udev/rules.d/99-zz-nvmap-fix.rules`を配置（JP7.2標準ルールが`/dev/nvmap`を0440にするため0660へ上書き。非rootのカメラバッファ確保に必須）
+- `/etc/tmpfiles.d/rtcpu-no-suspend.conf`を配置しカメラRTCPU(RCE)のランタイムサスペンドを無効化（サスペンドを挟むとセッション終了後にセンサが電源復帰せず、再起動までカメラ不能になる問題の恒久対策）
+- `/usr/local/bin/jetracer-camera-revive`・`jetracer-camera-diag`を配置し、`/etc/sudoers.d/jetracer-camera`でNOPASSWD実行を許可
 - Node.jsとClaude Codeを導入
 - `jupyterlab.service`／`ip_status.service`を作成・起動（`--no-services`で無効化）
 - Jetson USB device-modeサービスを再起動し、`usb1`→`l4tbr0`、`192.168.55.1/24`を設定
@@ -150,8 +153,8 @@ PY
 ## 走行時トラブルシューティング（17_run等、JP7.2実機で確定: 2026-08-08）
 
 - **「走行開始後、1フレーム目で固まる」＝TRTエンジンのデバイス不整合を最初に疑う**。症状: モデル読込は成功、camera.read()も返るが、`preprocess()`内の`.to(device)`（ただのGPUコピー）が永遠に返らない。ウィジェットのログには何も出ないが、**JupyterLabのLogコンソールに `[TRT] [W] Using an engine plan file across different models of devices is not supported and is likely to affect performance or even cause errors or deadlock.` が出ている**のが確定サイン。実測では**同一ハード・同一ファイルでもブートをまたぐとこの警告が出たり出なかったりする**（boot Aでビルドしたエンジンがboot Bで警告→カメラ+スレッド併走時にCUDA演算がデッドロック。単体プロセスでは警告付きでも動くことがあり、これが切り分けを難しくする）。**対処: 16_convertでエンジンを再変換する（Orin Nanoで約45秒）**。学習済みモデル(model/*.pth)はそのままでよい。エンジン(.pth=engine plan)はデバイス構成に密結合であり、別ボードへのコピーも不可。
-- **固まったカーネルをkillするとカメラが「腐る」**。ウェッジしたArgusクライアント（上記デッドロック中のカーネル等）をkillすると、以後の新規クライアントは`Failed to create CaptureSession`または起動直後の`INVALID_SETTINGS`で失敗し、nvargus-daemonのジャーナルに`(Argus) Error 0x00000011: Too many pending events`が洪水する。**`sudo systemctl restart nvargus-daemon`では直らないことがある**（VI/カメラRTCPUファームウェア層に状態が残るため）— その場合は**再起動が唯一の復旧手段**。
+- **固まったカーネルをkillするとカメラが「腐る」**。ウェッジしたArgusクライアント（上記デッドロック中のカーネル等）をkillすると、以後の新規クライアントは`Failed to create CaptureSession`または起動直後の`INVALID_SETTINGS`で失敗し、nvargus-daemonのジャーナルに`(Argus) Error 0x00000011: Too many pending events`が洪水する。**`sudo systemctl restart nvargus-daemon`では直らないことがある**（VI/カメラRTCPUファームウェア層に状態が残るため）— その場合は**再起動が唯一の復旧手段**。**（2026-08-16更新: 根本原因はカメラRTCPUのランタイムサスペンドによるセンサ電源復帰失敗と確定。本インストーラーはrtcpuサスペンド無効化+nvmap 0660で再発を防止し、`sudo jetracer-camera-revive`で再起動なしの復旧も可能になった。センサ生存確認は `i2ctransfer -f -y 9 w2@0x10 0x00 0x00 r2` → `0x02 0x19`が返れば生きている。未セッション時はNACKが正常＝リセット保持設計）**
 - **CSIカメラのクライアントは同時に1つだけ**。複数ノートブックのカーネルが生きているとカメラの取り合いで初期化失敗・ウェッジの原因になる。走行前にJupyterLabで「Shut Down All Kernels…」を実行し、17_runだけを開くのが安全。
 - **カーネル内スレッドの例外・ハングはノートブックに表示されない**。live()スレッドの死は無音。切り分けには`pip install py-spy`して`sudo py-spy dump --pid <kernel_pid>`が最速（futex待ち＝ユーザー空間ロック、nvgpu系wchan＝GPU待ちの区別もつく）。カーネルのPIDは`pgrep -af ipykernel`で特定。
 - 参考: jetcamの`CSICamera(width=224,height=224,capture_fps=60)`はソースキャップ640x480@60を要求し、Argusがセンサーモード4（1280x720@60）を選んでISP縮小する。健全なデーモンなら通る（fps=60はOrin Nanoで720pモードを選ぶための指定）。
-- **【要検証中】imx219-dualオーバーレイ＋実カメラ1台構成の「幽霊カメラ」問題**: JP7.2でdual DTB＋物理1台だと、Argusに実体のないmodule1が見え、クライアント接続時に`SCF: Error 0x00000004 addSourceByIndex`/`(fusa) BadValue nullptr fusaCsiStreamHandler.cpp`が出て、`Too many pending events`のイベント洪水（実測数万件/ブート）とフレーム配送不全（実測0.05fps）の疑いがある。**対処: 実カメラのポートを`ls /sys/bus/i2c/drivers/imx219/`で特定**（`10-0010`=cam_i2cmux/i2c@0=ポートA用オーバーレイ`imx219-A.dtbo`、`9-0010`=i2c@1=`imx219-C.dtbo`。readlinkでof_nodeを確認するのが確実）し、**シングル用.dtboで合成DTBを作り直してFDT行を差し替える**（fdtoverlay→fdtput i2c7 100kHz→extlinux.conf、要再起動）。カメラ2台構成のみdualを使う。インストーラーの`--camera-overlay`でdtboを指定可能。
+- **【要検証中】imx219-dualオーバーレイ＋実カメラ1台構成の「幽霊カメラ」問題**: JP7.2でdual DTB＋物理1台だと、Argusに実体のないmodule1が見え、クライアント接続時に`SCF: Error 0x00000004 addSourceByIndex`/`(fusa) BadValue nullptr fusaCsiStreamHandler.cpp`が出て、（注: 後者の`(fusa) BadValue nullptr`は**成功セッションでも毎回出る無害ノイズ**と確認済み〈2026-08-16〉。単独では異常のサインにならない）`Too many pending events`のイベント洪水（実測数万件/ブート）とフレーム配送不全（実測0.05fps）の疑いがある。**対処: 実カメラのポートを`ls /sys/bus/i2c/drivers/imx219/`で特定**（`10-0010`=cam_i2cmux/i2c@0=ポートA用オーバーレイ`imx219-A.dtbo`、`9-0010`=i2c@1=`imx219-C.dtbo`。readlinkでof_nodeを確認するのが確実）し、**シングル用.dtboで合成DTBを作り直してFDT行を差し替える**（fdtoverlay→fdtput i2c7 100kHz→extlinux.conf、要再起動）。カメラ2台構成のみdualを使う。インストーラーの`--camera-overlay`でdtboを指定可能。

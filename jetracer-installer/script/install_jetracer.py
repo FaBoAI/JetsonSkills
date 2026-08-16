@@ -13,6 +13,8 @@ JetRacer固有の追加:
 - TensorRT (pip) + torch2trt (--no-tensorrt で無効化可能)
 - FaBoPlatform/jetracer jetpack7.2 ブランチのeditable install
 - jupyterlab.service / ip_status.service (--no-services で無効化可能)
+- JetPack 7.2 CSIカメラ安定化 (nvmap udev 0660 / RTCPUサスペンド無効化 /
+  jetracer-camera-revive・diag スクリプト + sudoers)
 """
 
 from __future__ import annotations
@@ -1201,9 +1203,82 @@ sudo tee /etc/udev/rules.d/99-jetracer-hw.rules >/dev/null <<'EOF'
 SUBSYSTEM=="gpio", KERNEL=="gpiochip[0-9]*", GROUP="gpio", MODE="0660"
 KERNEL=="i2c-[0-9]*", GROUP="i2c", MODE="0660"
 EOF
+
+# JetPack 7.2の標準ルール(99-tegra-devices.rules, nvidia-l4t-init)は/dev/nvmapを
+# MODE 0440にするため、非rootのargusクライアントがNvBufSurface確保に失敗する
+# (NvBufSurfaceFromFd Failed / dmabuf_fd -1)。後勝ちルールで0660へ上書きする。
+sudo tee /etc/udev/rules.d/99-zz-nvmap-fix.rules >/dev/null <<'EOF'
+KERNEL=="nvmap", OWNER="root", GROUP="video", MODE="0660"
+EOF
+
 sudo udevadm control --reload-rules
 sudo udevadm trigger
+if [[ -e /dev/nvmap ]]; then
+  sudo chmod 0660 /dev/nvmap
+fi
 echo "NOTE: i2c/gpioグループ変更は再ログインまたは再起動後に反映されます。"
+
+# ----- JetPack 7.2 CSI camera stability fixes -----
+# カメラRTCPU(RCE)がランタイムサスペンドすると、argusセッション終了後の
+# センサ電源再投入が失敗し(IMX219がI2C NACK・SOF出力なし)、以後は再起動まで
+# カメラが復活しない。power/control=on固定でサスペンドを禁止する。
+RTCPU_PM_CONTROL=""
+for rtcpu_candidate in \
+  /sys/devices/platform/*rtcpu/power/control \
+  /sys/devices/platform/bus@0/*rtcpu/power/control; do
+  if [[ -f "$rtcpu_candidate" ]]; then
+    RTCPU_PM_CONTROL="$rtcpu_candidate"
+    break
+  fi
+done
+if [[ -n "$RTCPU_PM_CONTROL" ]]; then
+  echo on | sudo tee "$RTCPU_PM_CONTROL" >/dev/null
+  sudo tee /etc/tmpfiles.d/rtcpu-no-suspend.conf >/dev/null <<EOF
+w $RTCPU_PM_CONTROL - - - - on
+EOF
+  echo "Camera RTCPU runtime suspend: disabled ($RTCPU_PM_CONTROL = on)"
+else
+  echo "WARNING: rtcpu power controlが見つかりません。2回目以降のカメラオープンが失敗する場合があります。" >&2
+fi
+
+# 復旧スクリプト: センサが電源断のまま固まった場合にドライバ再バインドで
+# プローブ時の電源シーケンスを再実行し、argusデーモンも再起動する。
+sudo tee /usr/local/bin/jetracer-camera-revive >/dev/null <<'EOF'
+#!/bin/bash
+# JetRacer JP7.2: IMX219の電源再投入(ドライバ再バインド)+ nvargus-daemon再起動
+set -u
+SENSOR_DEV="9-0010"
+if [[ -e "/sys/bus/i2c/devices/$SENSOR_DEV" && -d /sys/bus/i2c/drivers/imx219 ]]; then
+  echo "$SENSOR_DEV" > /sys/bus/i2c/drivers/imx219/unbind 2>/dev/null || true
+  sleep 0.5
+  echo "$SENSOR_DEV" > /sys/bus/i2c/drivers/imx219/bind 2>/dev/null || true
+fi
+systemctl restart nvargus-daemon
+EOF
+sudo chmod 755 /usr/local/bin/jetracer-camera-revive
+
+# 診断スクリプト: カメラ関連のクロック/GPIO/レギュレータ状態を読み取り専用でダンプ。
+sudo tee /usr/local/bin/jetracer-camera-diag >/dev/null <<'EOF'
+#!/bin/bash
+# JetRacer JP7.2: カメラ関連のクロック/GPIO状態ダンプ(読み取りのみ)
+echo "=== clk (extperiph/cam) ==="
+grep -iE "extperiph|cam" /sys/kernel/debug/clk/clk_summary 2>/dev/null
+echo "=== gpio (cam) ==="
+grep -iE "cam" /sys/kernel/debug/gpio 2>/dev/null
+echo "=== regulator summary (cam lines) ==="
+grep -iE "cam|avdd|dvdd|iovdd" /sys/kernel/debug/regulator/regulator_summary 2>/dev/null
+EOF
+sudo chmod 755 /usr/local/bin/jetracer-camera-diag
+
+# 上記2スクリプトのみパスワード無しで実行可能にする(構文検証後に配置)。
+CAMERA_SUDOERS_TMP="$TMP/jetracer-camera-sudoers"
+cat > "$CAMERA_SUDOERS_TMP" <<EOF
+$JETRACER_USER ALL=(root) NOPASSWD: /usr/local/bin/jetracer-camera-revive
+$JETRACER_USER ALL=(root) NOPASSWD: /usr/local/bin/jetracer-camera-diag
+EOF
+sudo visudo -c -f "$CAMERA_SUDOERS_TMP"
+sudo install -m 440 -o root -g root "$CAMERA_SUDOERS_TMP" /etc/sudoers.d/jetracer-camera
+echo "Camera recovery helpers: jetracer-camera-revive / jetracer-camera-diag (sudo, NOPASSWD)"
 
 # Jetson.GPIO/BlinkaのJetsonモデル判定。
 # まず素の状態で判定し、失敗した場合のみBLINKA_FORCEBOARDを永続化する。
@@ -2208,6 +2283,7 @@ if [[ "$WITH_CAMERA" == "1" ]]; then
   else
     echo "CSI camera:   NOT configured (上記WARNINGを確認してください)"
   fi
+  echo "Camera fixes: nvmap udev 0660 / rtcpu no-suspend / jetracer-camera-revive"
 fi
 echo "------------------------------------------------------------------------"
 if [[ "$CAMERA_REBOOT_REQUIRED" -eq 1 ]]; then
