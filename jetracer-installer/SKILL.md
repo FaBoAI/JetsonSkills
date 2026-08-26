@@ -8,9 +8,10 @@ description: Jetson OrinへFaBo JetRacer (FaBoPlatform/jetracer jetpack7.2)を�
 JetPack 7.2搭載のJetson Orinへ、FaBo JetRacer（`FaBoPlatform/jetracer` jetpack7.2ブランチ）の
 実行環境を再現可能な構成で導入するスキルです。実行入口は`script/install_jetracer.py`です。
 
-`lerobot-installer`(v13)をベースにしており、共通基盤（Miniconda Python 3.13 /
-CUDA 13.2 / CUDA+GStreamer対応OpenCVカスタムWheel / PyTorch cu130）は同一です。
-OpenCV Wheelは同じ保存先（`~/wheels/opencv-jp72-py313-v2/`）を共有するため、
+共通基盤（Miniconda Python 3.13 / CUDA 13.2 / CUDA+GStreamer対応OpenCVカスタムWheel /
+PyTorch cu130）は`lerobot-installer`と**同一のファイルを共有**しています
+（`common/bash/`）。片方だけを修正してもう片方が取り残されることはありません。
+OpenCV Wheelも同じ保存先（`~/wheels/opencv-jp72-py313-v2/`）を共有するため、
 どちらかのインストーラーで構築済みならビルドはスキップされます。
 
 ## 使用対象
@@ -48,14 +49,14 @@ JetPack 6.x以前はFaBo公式の`FaBoPlatform/Jetson_script`
 - Minicondaと`jetracer`環境を作成・更新
 - `~/jetracer`へFaBoPlatform/jetracer jetpack7.2をclone（既存cloneは`reset --hard`せずff更新のみ。データセットは保持）
 - PyTorch／TorchVisionをCUDA 13系へ置換、OpenCVカスタムWheelを導入
-- TensorRT(pip)とtorch2trtを導入（`--no-tensorrt`で無効化）
+- TensorRT(pip)とtorch2trtを導入（`--no-with-tensorrt`で無効化）
 - `~/.bashrc`を更新（conda自動activate / CUDA PATH / JETSON_MODEL_NAME）
 - `gpio`/`i2c`グループ追加、`/etc/udev/rules.d/99-jetracer-hw.rules`を配置
 - `/etc/udev/rules.d/99-zz-nvmap-fix.rules`を配置（JP7.2標準ルールが`/dev/nvmap`を0440にするため0660へ上書き。非rootのカメラバッファ確保に必須）
 - `/etc/tmpfiles.d/rtcpu-no-suspend.conf`を配置しカメラRTCPU(RCE)のランタイムサスペンドを無効化（サスペンドを挟むとセッション終了後にセンサが電源復帰せず、再起動までカメラ不能になる問題の恒久対策）
 - `/usr/local/bin/jetracer-camera-revive`・`jetracer-camera-diag`を配置し、`/etc/sudoers.d/jetracer-camera`でNOPASSWD実行を許可
 - Node.jsとClaude Codeを導入
-- `jupyterlab.service`／`ip_status.service`を作成・起動（`--no-services`で無効化）
+- `jupyterlab.service`／`ip_status.service`を作成・起動（`--no-with-services`で無効化）
 - Jetson USB device-modeサービスを再起動し、`usb1`→`l4tbr0`、`192.168.55.1/24`を設定
 
 USB Ethernet経由のSSH接続は、最後のサービス再起動で一時切断される可能性があります。
@@ -74,11 +75,60 @@ python3 script/install_jetracer.py
 python3 script/install_jetracer.py --dry-run
 ```
 
-内蔵Bashの確認:
+生成されるBashの確認（実行はしない）:
 
 ```bash
-python3 script/install_jetracer.py --print-bash > /tmp/install_jetracer_v1.sh
+python3 script/install_jetracer.py --print-bash > /tmp/install_jetracer.sh
 ```
+
+構文チェックだけ行う:
+
+```bash
+python3 script/install_jetracer.py --print-bash | bash -n
+```
+
+## ディレクトリ構成とメンテナンス方針
+
+インストーラーは「データ宣言」「共通ロジック」「インストール手順」の3層に分離しています。
+1ファイルに全部入っていないため、変更したい関心事のファイルだけを開けば済みます。
+
+```
+JetsonSkills/
+├── common/
+│   ├── jetson_installer.py     共通フレームワーク（CLI組み立て・連結・実行）
+│   └── bash/                   lerobot-installerと共有するインストール手順
+│       ├── README.md           フラグメントの連結規約と責務一覧
+│       ├── 00_prelude.sh       strict mode / ERRトラップ / fail()
+│       ├── 10_config.sh 〜 95_constraints.sh
+│       │                       Miniconda / JetPack確認 / CUDA 13.2 /
+│       │                       OpenCVカスタムWheel / PyTorch cu130
+│       ├── 97_usb_net.sh       USB device-modeネットワーク
+│       └── 98_epilogue.sh      完了メッセージ共通部
+└── jetracer-installer/script/
+    ├── install_jetracer.py     ★入口。InstallerSpecを宣言するだけ
+    └── bash/                   JetRacer固有のインストール手順
+        ├── 10_vars.sh          固有変数・対象ユーザー確認
+        ├── 30_jupyter.sh       JupyterLab / ipywidgets / jetcam
+        ├── 40_hardware.sh      GPIO / I2C / OLED / PCA9685
+        ├── 45_camera_fixes.sh  nvmap udev / RTCPUサスペンド無効化
+        ├── 50_ssd1306.sh       SSD1306 I2Cペーシングラッパー
+        ├── 55_jetracer_src.sh  jetracer本体のclone・editable install
+        ├── 60_camera_overlay.sh CSIカメラDTオーバーレイ（FDTマージ）
+        ├── 65_tensorrt.sh      TensorRT + torch2trt
+        ├── 75_verify.sh        依存関係の総合検証
+        ├── 80_services.sh      jupyterlab / ip_status サービス
+        └── 99_summary.sh       完了サマリ
+```
+
+- **入れるものを変えたい**（バージョン・既定値・オプション追加）
+  → `install_jetracer.py` の `SPEC` だけを編集する。
+- **JetRacer固有の手順を変えたい** → `script/bash/` の該当ファイルだけを編集する。
+- **共通基盤を変えたい** → `common/bash/` を編集する。**lerobot-installerにも影響する**。
+- 連結順は `SPEC.fragments` の記述順。規約は `common/bash/README.md` を参照。
+- フラグメントは構文的に完結させること（`if`/`fi`やヒアドキュメントを分断しない）。
+
+`common/` はレポジトリ全体をcloneしていれば自動で見つかります。
+別の場所に置く場合は `JETSON_INSTALLER_COMMON_DIR` で指定してください。
 
 ## 主なオプション
 
@@ -92,8 +142,9 @@ python3 script/install_jetracer.py --print-bash > /tmp/install_jetracer_v1.sh
 --jetson-model NAME        JETSON_MODEL_NAME値。既定: JETSON_ORIN_NANO
 --jupyter-port N           既定: 8888
 --jupyter-password PW      既定: jetson
---no-tensorrt              TensorRT/torch2trtを省略（03/16ノートブック不可になる）
---no-services              systemdサービスを設定しない
+--no-with-tensorrt         TensorRT/torch2trtを省略（03/16ノートブック不可になる）
+--no-with-services         systemdサービスを設定しない
+--no-with-camera           CSIカメラのDTオーバーレイを設定しない
 --no-reuse-opencv-wheel    OpenCVを強制再ビルド
 --no-reuse-pytorch-cu130   PyTorchを再インストール
 ```
@@ -135,7 +186,7 @@ PY
 
 ## ハードウェア依存の注意
 
-- **CSIカメラ(IMX219) — インストーラーが自動設定（要再起動）**: JetPack 7.2では`jetson-io.py`が「No DTB found」で**動作しない**（実機確認済み）。さらに`extlinux.conf`の`OVERLAYS`行はFDT行なしではUEFIランチャーに無視される。本インストーラーは(1)`/proc/device-tree/compatible`第1要素と一致するベースDTBを`/boot`から一意特定、(2)`fdtoverlay`でIMX219 dualオーバーレイを事前マージ、(3)`FDT /boot/kernel_<base>-jetracer-camera.dtb`行を`extlinux.conf`へ追加する（バックアップ作成、独自FDT行がある場合は安全のためスキップ）。**再起動後に`/dev/video0`が出現**（Orin Nano Super + JP7.2実機で検証済み）。`--no-camera`で無効化、`--camera-overlay`でdtbo変更可。USBカメラは設定不要。
+- **CSIカメラ(IMX219) — インストーラーが自動設定（要再起動）**: JetPack 7.2では`jetson-io.py`が「No DTB found」で**動作しない**（実機確認済み）。さらに`extlinux.conf`の`OVERLAYS`行はFDT行なしではUEFIランチャーに無視される。本インストーラーは(1)`/proc/device-tree/compatible`第1要素と一致するベースDTBを`/boot`から一意特定、(2)`fdtoverlay`でIMX219 dualオーバーレイを事前マージ、(3)`FDT /boot/kernel_<base>-jetracer-camera.dtb`行を`extlinux.conf`へ追加する（バックアップ作成、独自FDT行がある場合は安全のためスキップ）。**再起動後に`/dev/video0`が出現**（Orin Nano Super + JP7.2実機で検証済み）。`--no-with-camera`で無効化、`--camera-overlay`でdtbo変更可。USBカメラは設定不要。
 - **PCA9685(0x40)/OLED(0x3c)**: インストール中にI2Cバスを走査して検出状況を表示する。Orin Nanoでは40ピンヘッダのI2C1＝バス7に両デバイスが載る（0x40は内蔵INA電力モニタとして他バスにも見えるので注意）。`NvidiaRacecar()`の実体化はPCA9685接続時のみ可能。
 - **SSD1306の400kHz問題（JetPack 7.2実機で確定・修正済み）**: JP7.2はヘッダI2C（バス7）を400kHzで駆動する（JP6は100kHz）。400kHzだとSSD1306は（1）フレームバッファ連続書き込みが`Errno 110/121`でウェッジ、（2）さらに深刻な形として**ACKは全て返るのに初期化コマンドがビット化けし「エラーゼロ・リスタート0のまま真っ暗」**になる（一晩で再発を実測）。**本命の修正はDTBのI2C7クロックを100kHzへ戻すこと**で、インストーラーがカメラ用マージDTBに`fdtput`で恒久適用する（`--i2c7-clock`、既定100000、0で無効。要再起動）。100kHz化直後に表示が復活することを実機確認済み。加えて防御層として`ip_status_paced.py`ラッパーを`$CONDA_PREFIX/share/jetracer/`へ生成し、`ip_status.service`はラッパー経由で`wifi_stats.py`を実行する（FaBoリポジトリのファイルは改変しない）: ①1.5msペーシング＋リトライ（コマンド/データ両方、`SSD1306_I2C_PACE_S`/`SSD1306_I2C_RETRIES`）②コントラスト0xFF（`SSD1306_CONTRAST`）③**クラシックbitmapフォント＋全行2px上シフト** — このフォントはセル内インクが+2px開始のため、`draw.text`を2px上へずらすと4行（8pxピッチ）が128x32にピクセル単位で収まる（ユーザー視認確認済み）。TTF size8は1bitパネルで線が細く崩れて見えるため不採用。`SSD1306_FONT=default`で無効化 ④電源モード表示 — `nvpmodel -q`のモード名を4行目`PWR:`に表示（表示は`MAXN-SUPER`のように`_`→`-`置換。`_`と小文字`p`のディセンダだけが最下段からはみ出すため。`SSD1306_SHOW_POWER=0`で無効化）⑤**60秒毎のフル再初期化**（自己修復、`SSD1306_REINIT_FRAMES`）⑥**低頻度更新＋二度書き**（`SSD1306_UPDATE_S`=10秒毎にのみパネル書き込み、`SSD1306_WRITE_PASSES`=2回連続書き込みで化けバイトを上書き修復。バス7にセンサー等を追加するとプルアップ並列化でDCマージンが崩れ、ACKされたままビット化けする転送が発生する — 実測でセンサー追加時にエラー率0%→2.8%。書き込みパス失敗はフレーム単位で吸収しサービスは落とさない）。unitには`ExecStartPre=/bin/sleep 10`のboot安定待ちも入る。**バス7へのセンサー追加時の推奨はモジュール側プルアップの無効化**（合成プルアップは基板3.3k∥キャリア2.2k≒1.3kΩで既に十分強い）、または別バス（ピン27/28=i2c-1）への移設。
 - **i2c/gpioグループ**: 反映には再ログインまたは再起動が必要（systemdサービスは起動時にグループ解決されるため影響なし）。
@@ -143,7 +194,7 @@ PY
 
 ## 既知の判断・制約（すべてJP7.2実機で完走検証済み: 2026-08-08）
 
-- **TensorRTはpip `tensorrt-cu13<11`に固定**（実機で10.16.1.11が導入され動作確認済み）。TRT 11はINT8キャリブレータAPI（`CalibrationAlgoType`等）が削除されており`torch2trt` 0.5.0がimportできない。aptのpython3-libnvinferはシステムPython用のため使わない。ディストリビューション名は`tensorrt`ではなく`tensorrt-cu13`（メタデータ検証時に注意）。失敗時は`--no-tensorrt`で残りを完走できる。
+- **TensorRTはpip `tensorrt-cu13<11`に固定**（実機で10.16.1.11が導入され動作確認済み）。TRT 11はINT8キャリブレータAPI（`CalibrationAlgoType`等）が削除されており`torch2trt` 0.5.0がimportできない。aptのpython3-libnvinferはシステムPython用のため使わない。ディストリビューション名は`tensorrt`ではなく`tensorrt-cu13`（メタデータ検証時に注意）。失敗時は`--no-with-tensorrt`で残りを完走できる。
 - **`jupyter_clickable_image_widget`はJupyterLab 4用federated labextensionをインストーラーがビルドして配置する**（`jupyter labextension list`に載るところまで検証・必須チェック）。実機で判明した罠: (1) 本家jaybdubに`dev-ipywidgets8`ブランチは無い→**tokk-nvフォーク**を使う（FaBo公式と同じ）、(2) npmは`--ignore-scripts`必須 — prepublishフックがyarn+旧webpackを要求し、**スワップ0のJP7.2既定構成では実行中にOOMで本体ごとハングする**（実際に一度クラッシュ）、(3) `@jupyter-widgets/controls`はフォークの依存記載漏れ、(4) 同梱の`@jupyterlab/builder@^3`はlicense-webpack-pluginがNode 24と非互換→**builder@^4で差し替えビルド**。スワップ0なら一時swapfileを作成して保護する。
 - **`smbus2`を必ず導入**: FaBo独自のJP7.x用PCA9685ドライバ（`jetracer/pca9685.py`、Blinka非依存）が使用する。なおBlinkaの`board`自動判定自体はJP7.2で動作した（`board: JETSON_ORIN_NANO`）。
 - 既存の`~/jetracer`は`reset --hard`せずff更新のみ。**未コミット変更がある場合はブランチ切替もスキップ**して現状維持（実機はmaster+ローカル改造で運用中でも完走する）。`utils/wifi_stats.py`が現ブランチに無い場合は`origin/jetpack7.2`から抽出したコピーを使用する。

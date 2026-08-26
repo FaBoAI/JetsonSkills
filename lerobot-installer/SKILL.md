@@ -64,14 +64,14 @@ opencv_python_headless-4.13.0.92+jp72cuda132-cp313-cp313-linux_aarch64.whl
 スキルディレクトリをカレントにして実行します。
 
 ```bash
-python3 script/install_lerobot_jp72.py
+python3 script/install_lerobot.py
 ```
 
 長時間処理を保護する場合:
 
 ```bash
 tmux new -s lerobot-install
-python3 script/install_lerobot_jp72.py
+python3 script/install_lerobot.py
 ```
 
 ## 既存OpenCV／PyTorchを再利用
@@ -79,7 +79,7 @@ python3 script/install_lerobot_jp72.py
 既定値で両方とも再利用します。
 
 ```bash
-python3 script/install_lerobot_jp72.py \
+python3 script/install_lerobot.py \
   --reuse-opencv-wheel \
   --reuse-pytorch-cu130
 ```
@@ -93,14 +93,14 @@ python3 script/install_lerobot_jp72.py \
 別の保存先を使う場合:
 
 ```bash
-python3 script/install_lerobot_jp72.py \
+python3 script/install_lerobot.py \
   --wheel-dir /home/jetson/wheels/opencv-jp72-py313-v2
 ```
 
 ## 強制再ビルド／再インストール
 
 ```bash
-python3 script/install_lerobot_jp72.py \
+python3 script/install_lerobot.py \
   --no-reuse-opencv-wheel \
   --no-reuse-pytorch-cu130 \
   --jobs 1
@@ -111,14 +111,58 @@ Orin Nanoでメモリ不足が起きる場合、`--jobs 1`を使用します。
 ## 設定確認だけ行う
 
 ```bash
-python3 script/install_lerobot_jp72.py --dry-run
+python3 script/install_lerobot.py --dry-run
 ```
 
-内蔵Bash実装を確認する場合:
+生成されるBashを確認する場合:
 
 ```bash
-python3 script/install_lerobot_jp72.py --print-bash > /tmp/install_lerobot_v12.sh
+python3 script/install_lerobot.py --print-bash > /tmp/install_lerobot.sh
 ```
+
+構文チェックだけ行う:
+
+```bash
+python3 script/install_lerobot.py --print-bash | bash -n
+```
+
+## ディレクトリ構成とメンテナンス方針
+
+インストーラーは「データ宣言」「共通ロジック」「インストール手順」の3層に分離しています。
+1ファイルに全部入っていないため、変更したい関心事のファイルだけを開けば済みます。
+
+```
+JetsonSkills/
+├── common/
+│   ├── jetson_installer.py     共通フレームワーク（CLI組み立て・連結・実行）
+│   └── bash/                   jetracer-installerと共有するインストール手順
+│       ├── README.md           フラグメントの連結規約と責務一覧
+│       ├── 00_prelude.sh       strict mode / ERRトラップ / fail()
+│       ├── 10_config.sh 〜 95_constraints.sh
+│       │                       Miniconda / JetPack確認 / CUDA 13.2 /
+│       │                       OpenCVカスタムWheel / PyTorch cu130
+│       ├── 97_usb_net.sh       USB device-modeネットワーク
+│       └── 98_epilogue.sh      完了メッセージ共通部
+└── lerobot-installer/script/
+    ├── install_lerobot.py      ★入口。InstallerSpecを宣言するだけ
+    └── bash/                   LeRobot固有のインストール手順
+        ├── 10_vars.sh          固有変数（バージョン・clone先）
+        ├── 20_lerobot_src.sh   clone と pyproject.toml の cu130 patch
+        ├── 30_deps.sh          依存導入・editable install・総合検証
+        ├── 40_ttyacm_udev.sh   ttyACM0/1 を 0666 に固定
+        ├── 50_usb_audio.sh     USBオーディオ出力の自動選択
+        └── 99_summary.sh       完了サマリ
+```
+
+- **入れるものを変えたい**（バージョン・既定値・オプション追加）
+  → `install_lerobot.py` の `SPEC` だけを編集する。
+- **LeRobot固有の手順を変えたい** → `script/bash/` の該当ファイルだけを編集する。
+- **共通基盤を変えたい** → `common/bash/` を編集する。**jetracer-installerにも影響する**。
+- 連結順は `SPEC.fragments` の記述順。規約は `common/bash/README.md` を参照。
+- フラグメントは構文的に完結させること（`if`/`fi`やヒアドキュメントを分断しない）。
+
+`common/` はレポジトリ全体をcloneしていれば自動で見つかります。
+別の場所に置く場合は `JETSON_INSTALLER_COMMON_DIR` で指定してください。
 
 ## 主なオプション
 
@@ -146,7 +190,7 @@ python3 script/install_lerobot_jp72.py --print-bash > /tmp/install_lerobot_v12.s
 全オプション:
 
 ```bash
-python3 script/install_lerobot_jp72.py --help
+python3 script/install_lerobot.py --help
 ```
 
 ## 導入される主要構成
