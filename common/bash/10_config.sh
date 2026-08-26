@@ -1,0 +1,22 @@
+# ===== 共通設定変数 =====
+# Conda環境名 / 並列数 / Miniconda / PyTorch / OpenCVのバージョン既定値。
+# プレースホルダー @@TARGET_ENV_DEFAULT@@ は install_*.py が置換する。
+#
+# このファイルは共通/固有フラグメントとして install_*.py が連結して使用する。
+# 単体では実行しない。
+
+TARGET_ENV="${TARGET_ENV:-@@TARGET_ENV_DEFAULT@@}"
+JOBS="${JOBS:-2}"
+MINICONDA_DIR="${MINICONDA_DIR:-$HOME/miniconda}"
+MINICONDA_INSTALLER="${MINICONDA_INSTALLER:-Miniconda3-py313_26.5.3-1-Linux-aarch64.sh}"
+MINICONDA_URL="${MINICONDA_URL:-https://repo.anaconda.com/miniconda/$MINICONDA_INSTALLER}"
+MINICONDA_SHA256="${MINICONDA_SHA256:-4eaf1f2d83ede3ad010afa6ad19bef69893ca4667ba5996f51efb3080c08a70d}"
+PYTORCH_INDEX_URL="${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}"
+TORCH_VERSION="${TORCH_VERSION:-2.10.0+cu130}"
+TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.25.0+cu130}"
+REUSE_OPENCV_WHEEL="${REUSE_OPENCV_WHEEL:-1}"
+REUSE_PYTORCH_CU130="${REUSE_PYTORCH_CU130:-1}"
+ORIGINAL_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+OPENCV_TAG="4.13.0"
+OPENCV_PY_TAG="92"
+PACKAGE_VERSION="4.13.0.92+jp72cuda132"
