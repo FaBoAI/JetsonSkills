@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LeRobot 0.6.0 installer launcher for JetPack 7.2 / Jetson Orin.
+"""LeRobot 0.6.0 installer launcher for JetPack 7.2.x / Jetson AGX Thor (and Orin).
 
 This Python entry point wraps the verified v12 Bash installer. It exposes the
 installer's important environment variables as command-line options, writes the
@@ -19,13 +19,16 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
-INSTALLER_VERSION = "12"
+INSTALLER_VERSION = "13-thor"
 
 INSTALLER_BASH = r"""
 #!/usr/bin/env bash
-# JetPack 7.2 / Jetson Orin / CUDA 13.2 / Conda Python 3.13
+# JetPack 7.2.x / Jetson AGX Thor (sm_110) or Orin (sm_87) / CUDA 13.2 / Conda Python 3.13
 # Build and install an OpenCV 4.13 custom wheel with CUDA + GStreamer.
 # v12: v11 + fix ERR-trap handling around pip check and persist the pip-check log.
+# v13-thor (diffusion/pusht extras added): auto-detect the GPU compute capability (Thor = 11.0 / sm_110) instead of
+#           hard-coding Orin sm_87; arch-tagged OpenCV wheel/version so an Orin wheel is
+#           never reused on Thor; default build jobs = nproc.
 
 set -Eeuo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
@@ -51,7 +54,7 @@ fail() {
 }
 
 TARGET_ENV="${TARGET_ENV:-lerobot}"
-JOBS="${JOBS:-2}"
+JOBS="${JOBS:-$(nproc)}"
 MINICONDA_DIR="${MINICONDA_DIR:-$HOME/miniconda}"
 MINICONDA_INSTALLER="${MINICONDA_INSTALLER:-Miniconda3-py313_26.5.3-1-Linux-aarch64.sh}"
 MINICONDA_URL="${MINICONDA_URL:-https://repo.anaconda.com/miniconda/$MINICONDA_INSTALLER}"
@@ -68,7 +71,8 @@ REUSE_PYTORCH_CU130="${REUSE_PYTORCH_CU130:-1}"
 ORIGINAL_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
 OPENCV_TAG="4.13.0"
 OPENCV_PY_TAG="92"
-PACKAGE_VERSION="4.13.0.92+jp72cuda132"
+PACKAGE_VERSION_BASE="4.13.0.92+jp72cuda132"
+# PACKAGE_VERSION gets the detected arch suffix (e.g. ...sm110) after CUDA detection.
 
 # ----- One disposable workspace for every temporary artifact -----
 # The final custom wheel and logs remain under WHEEL_DIR; source trees,
@@ -85,7 +89,7 @@ mkdir -p "$PIP_CACHE_DIR" "$CONDA_PKGS_DIRS" "$npm_config_cache"
 WORK_ROOT="${WORK_ROOT:-$TMP/opencv-jp72-py313-v2}"
 REPO="$WORK_ROOT/opencv-python"
 BUILD_ENV_PREFIX="${BUILD_ENV_PREFIX:-$TMP/conda-opencv-build313}"
-WHEEL_DIR="${WHEEL_DIR:-$HOME/wheels/opencv-jp72-py313-v2}"
+WHEEL_DIR="${WHEEL_DIR:-$HOME/wheels/opencv-jp72-py313-v3}"
 BUILD_LOG="$WHEEL_DIR/build.log"
 TEST_ROOT=""
 CUDA_TEST_DIR=""
@@ -116,7 +120,8 @@ echo "Temporary workspace is removed automatically on exit."
 # ----- Platform / sudo preflight -----
 [[ "$(uname -m)" == "aarch64" ]] || fail "aarch64専用です: $(uname -m)"
 
-sudo -v
+# NOPASSWD環境ではsudo -vがverifypw=allにより失敗するため、先に-nで確認する。
+sudo -n true 2>/dev/null || sudo -v
 (
   while kill -0 "$$" >/dev/null 2>&1; do
     sudo -n true >/dev/null 2>&1 || exit 0
@@ -397,6 +402,35 @@ CUDA_TARGET="$CUDA_HOME/targets/sbsa-linux"
 }
 [[ -x /usr/bin/gcc && -x /usr/bin/g++ ]] || fail "/usr/bin/gcc, /usr/bin/g++が必要です"
 
+# ----- GPU compute capability detection -----
+# Jetson AGX Thor = 11.0 (sm_110, CUDA 13 naming), Jetson Orin = 8.7 (sm_87).
+# CUDA_ARCH_BIN=11.0 などで明示指定も可能。
+if [[ -z "${CUDA_ARCH_BIN:-}" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  CUDA_ARCH_BIN="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+fi
+if [[ -z "${CUDA_ARCH_BIN:-}" ]]; then
+  ARCH_PROBE_DIR="$(mktemp -d)"
+  cat > "$ARCH_PROBE_DIR/probe.cu" <<'CU'
+#include <cuda_runtime.h>
+#include <cstdio>
+int main() {
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, 0) != cudaSuccess) return 1;
+    std::printf("%d.%d\n", p.major, p.minor);
+    return 0;
+}
+CU
+  "$NVCC" -ccbin /usr/bin/g++ "$ARCH_PROBE_DIR/probe.cu" -o "$ARCH_PROBE_DIR/probe"
+  CUDA_ARCH_BIN="$("$ARCH_PROBE_DIR/probe" || true)"
+  rm -rf "$ARCH_PROBE_DIR"
+fi
+[[ "${CUDA_ARCH_BIN:-}" =~ ^[0-9]+\.[0-9]+$ ]] \
+  || fail "GPU compute capabilityを検出できません: '${CUDA_ARCH_BIN:-}'（CUDA_ARCH_BIN=11.0 等で指定可能）"
+CUDA_ARCH_NUM="${CUDA_ARCH_BIN/./}"
+PACKAGE_VERSION="${PACKAGE_VERSION_BASE}sm${CUDA_ARCH_NUM}"
+echo "GPU compute capability: ${CUDA_ARCH_BIN} (sm_${CUDA_ARCH_NUM})"
+echo "OpenCV package version: ${PACKAGE_VERSION}"
+
 # 新しい対話shellでもnvccを見つけられるよう、CUDAのPATHだけを永続化する。
 # LD_LIBRARY_PATHはPyTorchの同梱CUDA 12.6との競合を避けるため永続化しない。
 BASHRC_CUDA_BEGIN='# >>> JetPack 7.2 CUDA 13.2 PATH >>>'
@@ -439,7 +473,7 @@ echo "CUDA_HOME: $CUDA_HOME"
 /usr/bin/gcc --version | head -n 1
 /usr/bin/pkg-config --modversion gstreamer-1.0
 
-# Compile and run one native SM 8.7 CUDA kernel before building OpenCV.
+# Compile and run one native CUDA kernel for the detected GPU before building OpenCV.
 CUDA_TEST_DIR="$(mktemp -d)"
 cat > "$CUDA_TEST_DIR/test.cu" <<'CU'
 #include <cuda_runtime.h>
@@ -454,21 +488,23 @@ int main() {
     if (cudaDeviceSynchronize() != cudaSuccess) return 4;
     if (cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return 5;
     cudaFree(d);
-    std::printf("CUDA SM87 preflight result: %d\n", h);
+    std::printf("CUDA native-arch preflight result: %d\n", h);
     return h == 42 ? 0 : 6;
 }
 CU
-"$NVCC" -ccbin /usr/bin/g++ -arch=sm_87 \
+"$NVCC" -ccbin /usr/bin/g++ -arch="sm_${CUDA_ARCH_NUM}" \
   "$CUDA_TEST_DIR/test.cu" -o "$CUDA_TEST_DIR/test"
 "$CUDA_TEST_DIR/test"
 rm -rf "$CUDA_TEST_DIR"
 CUDA_TEST_DIR=""
 
 # ----- Reuse an existing verified custom OpenCV wheel when available -----
-if [[ "$REUSE_OPENCV_WHEEL" == "1" ]]; then
+# WHEEL_DIRが未作成の初回はfindが失敗し、process substitution内でERR trapが
+# 誤ったERRORを表示するため、ディレクトリが存在する場合だけ探索する。
+if [[ "$REUSE_OPENCV_WHEEL" == "1" && -d "$WHEEL_DIR" ]]; then
   mapfile -t EXISTING_OPENCV_WHEELS < <(
     find "$WHEEL_DIR" -maxdepth 1 -type f \
-      -name 'opencv_python_headless-4.13.0.92+jp72cuda132-cp313-*-linux_aarch64.whl' \
+      -name "opencv_python_headless-${PACKAGE_VERSION}-cp313-*-linux_aarch64.whl" \
       -print 2>/dev/null | sort
   )
   if [[ "${#EXISTING_OPENCV_WHEELS[@]}" -eq 1 ]]; then
@@ -593,8 +629,8 @@ CMAKE_OPTIONS=(
   "-DCUDA_TOOLKIT_ROOT_DIR=$CUDA_HOME"
   "-DCUDAToolkit_ROOT=$CUDA_HOME"
   "-DCUDA_TOOLKIT_TARGET_DIR=$CUDA_TARGET"
-  -DCMAKE_CUDA_ARCHITECTURES=87
-  -DCUDA_ARCH_BIN=8.7
+  "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH_NUM}"
+  "-DCUDA_ARCH_BIN=${CUDA_ARCH_BIN}"
   -DCUDA_ARCH_PTX=
   -DOPENCV_CMAKE_CUDA_DEBUG=ON
   -DWITH_CUDA=ON
@@ -683,7 +719,7 @@ mapfile -t WHEELS < <(find "$WHEEL_DIR" -maxdepth 1 -type f \
   fail "custom wheelを一意に特定できません"
 }
 WHEEL="${WHEELS[0]}"
-[[ "$(basename "$WHEEL")" == *jp72cuda132* ]] \
+[[ "$(basename "$WHEEL")" == *"jp72cuda132sm${CUDA_ARCH_NUM}"* ]] \
   || fail "custom versionを含まないwheelです: $WHEEL"
 
 python - "$WHEEL" "$PACKAGE_VERSION" <<'PY'
@@ -704,7 +740,7 @@ print("Wheel metadata: OK")
 PY
 sha256sum "$WHEEL" | tee "$WHEEL.sha256"
 else
-  [[ "$(basename "$WHEEL")" == *jp72cuda132* ]] \
+  [[ "$(basename "$WHEEL")" == *"jp72cuda132sm${CUDA_ARCH_NUM}"* ]] \
     || fail "既存wheelにcustom versionがありません: $WHEEL"
   sha256sum "$WHEEL" | tee "$WHEEL.sha256"
 fi
@@ -1008,7 +1044,7 @@ try:
 except PackageNotFoundError as exc:
     raise RuntimeError("nvidia-cusparselt-cu13が導入されていません") from exc
 
-# CUDA availabilityだけでなく、Orin上でGEMMと畳み込みを実行する。
+# CUDA availabilityだけでなく、Jetson GPU上でGEMMと畳み込みを実行する。
 x = torch.randn((512, 512), device="cuda")
 y = x @ x
 conv = torch.nn.Conv2d(3, 16, 3, padding=1, device="cuda")
@@ -1019,6 +1055,9 @@ if not torch.isfinite(y).all() or not torch.isfinite(z).all():
 
 print("GPU:", torch.cuda.get_device_name(0))
 print("GPU capability:", torch.cuda.get_device_capability(0))
+major, minor = torch.cuda.get_device_capability(0)
+if f"sm_{major}{minor}" not in torch.cuda.get_arch_list():
+    raise RuntimeError(f"PyTorch wheelにsm_{major}{minor}のkernelが含まれていません")
 print("PyTorch CUDA 13 kernels: OK")
 PY
 
@@ -1161,6 +1200,16 @@ python -m pip install \
   "feetech-servo-sdk>=1.0.0,<2.0.0" \
   "dynamixel-sdk>=3.7.31,<3.9.0"
 
+# Diffusion policy (lerobot[diffusion]) + PushT simulation (lerobot[pusht])
+# lerobot-train --policy.type=diffusion と lerobot-eval --env.type=pusht 用。
+# NOTE: LeRobot 0.6.0のlerobot-evalはasync vector envのworkerでgym_pushtを
+#       登録できないため、評価時は --eval.use_async_envs=false を指定する。
+python -m pip install \
+  --constraint "$RUNTIME_CONSTRAINTS" \
+  "diffusers>=0.27.2,<0.36.0" \
+  "gym-pusht>=0.1.5,<0.2.0" \
+  "pymunk>=6.6.0,<7.0.0"
+
 # Verify optional packages and ensure the custom CUDA/GStreamer OpenCV was not replaced.
 EXPECTED_OPENCV_VERSION="$PACKAGE_VERSION" python -P - <<'PY'
 from importlib.metadata import PackageNotFoundError, version
@@ -1182,6 +1231,9 @@ packages = (
     "pyserial",
     "feetech-servo-sdk",
     "dynamixel-sdk",
+    "diffusers",
+    "gym-pusht",
+    "pymunk",
 )
 
 print("=" * 72)
@@ -1243,6 +1295,14 @@ if cv2.cuda.getCudaEnabledDeviceCount() < 1:
     raise RuntimeError("OpenCV cannot access a CUDA device")
 if not torch.cuda.is_available():
     raise RuntimeError("PyTorch CUDA is unavailable")
+
+import gymnasium as gym
+import gym_pusht  # noqa: F401  (registers gym_pusht/PushT-v0)
+from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy  # noqa: F401
+env = gym.make("gym_pusht/PushT-v0", obs_type="pixels_agent_pos")
+obs, _ = env.reset(seed=0)
+env.close()
+print("Diffusion policy import + PushT env:", sorted(obs.keys()))
 
 print("LeRobot dependencies + CUDA/GStreamer verification: OK")
 print("=" * 72)
@@ -1648,13 +1708,13 @@ def _env_assignment(value: str) -> tuple[str, str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "JetPack 7.2 / Jetson OrinへLeRobot 0.6.0、PyTorch cu130、"
+            "JetPack 7.2.x / Jetson AGX Thor (Orin対応)へLeRobot 0.6.0、PyTorch cu130、"
             "CUDA+GStreamer対応OpenCVを導入します。"
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--target-env", default="lerobot", help="Conda環境名")
-    parser.add_argument("--jobs", type=int, default=2, help="OpenCVビルド並列数")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="OpenCVビルド並列数")
     parser.add_argument(
         "--miniconda-dir",
         type=Path,
@@ -1664,7 +1724,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wheel-dir",
         type=Path,
-        default=Path.home() / "wheels/opencv-jp72-py313-v2",
+        default=Path.home() / "wheels/opencv-jp72-py313-v3",
         help="OpenCV Wheelとログの永続保存先",
     )
     parser.add_argument(
@@ -1683,6 +1743,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--cuda-home-override",
         type=Path,
         help="CUDA 13.2の場所を明示（例: /usr/local/cuda-13.2）",
+    )
+    parser.add_argument(
+        "--cuda-arch-bin",
+        help="GPU compute capabilityを明示（Thor: 11.0, Orin: 8.7）。省略時は自動検出",
     )
     parser.add_argument(
         "--reuse-opencv-wheel",
@@ -1771,6 +1835,8 @@ def build_environment(args: argparse.Namespace) -> dict[str, str]:
     )
     if args.cuda_home_override:
         env["CUDA_HOME_OVERRIDE"] = str(args.cuda_home_override.expanduser().resolve())
+    if args.cuda_arch_bin:
+        env["CUDA_ARCH_BIN"] = args.cuda_arch_bin
     if args.usb_audio_sink_pattern:
         env["USB_AUDIO_SINK_PATTERN"] = args.usb_audio_sink_pattern
     for key, value in args.env:
@@ -1787,6 +1853,7 @@ def _summary(env: dict[str, str], cwd: Path) -> str:
         "LEROBOT_SRC",
         "TMP_PARENT",
         "CUDA_HOME_OVERRIDE",
+        "CUDA_ARCH_BIN",
         "REUSE_OPENCV_WHEEL",
         "REUSE_PYTORCH_CU130",
         "USB_AUDIO_AUTOSELECT",
@@ -1810,7 +1877,7 @@ def run_installer(env: dict[str, str], cwd: Path) -> int:
     tmp_parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="lerobot-skill-launcher.", dir=tmp_parent) as td:
-        bash_path = Path(td) / "install_lerobot_v12.sh"
+        bash_path = Path(td) / f"install_lerobot_v{INSTALLER_VERSION}.sh"
         bash_path.write_text(INSTALLER_BASH.lstrip("\n"), encoding="utf-8")
         bash_path.chmod(0o755)
 
