@@ -916,8 +916,9 @@ fi
 # 正しいcu130環境が既に動作している場合は、大容量PyTorch wheelの再取得を省略する。
 PYTORCH_REUSE_OK=0
 if [[ "$REUSE_PYTORCH_CU130" == "1" ]]; then
-  set +e
-  python -P - <<'PY'
+  # ERR trapが有効なため、`set +e`だけでは非0終了でon_errorが発火して停止する
+  # （torch未導入の新規環境で必ず発生）。`if`の条件式として実行して終了コードを取得する。
+  if python -P - <<'PY'
 from importlib.metadata import PackageNotFoundError, distributions, version
 import torch
 import torchvision
@@ -950,8 +951,11 @@ torch.cuda.synchronize()
 if not torch.isfinite(y).all():
     raise SystemExit(1)
 PY
-  PYTORCH_REUSE_RC=$?
-  set -e
+  then
+    PYTORCH_REUSE_RC=0
+  else
+    PYTORCH_REUSE_RC=$?
+  fi
   if [[ "$PYTORCH_REUSE_RC" -eq 0 ]]; then
     PYTORCH_REUSE_OK=1
     echo "既存のPyTorch 2.10.0+cu130環境を再利用します。"
